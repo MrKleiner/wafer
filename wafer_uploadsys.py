@@ -8,15 +8,19 @@ from pathlib import Path
 
 from .wafer_util import *
 from .wafer_exceptions import *
-from .wafer_dbsys import DBAUploadInstance
+from .wafer_dbsys import (
+	DBAUploadInstance,
+	BasicDBConnection,
+)
 
+from .jag.jag_util import str_exception
 
 
 class WaferFileUploadChunkWriter(NamedPrint):
 	def __init__(self, chunk_instance, declared_hash_hex):
-		self.chunk_instance =    chunk_instance
-		self.chunk_size =        chunk_instance.chunk_array.chunk_size
-		self.chunk_fpath =       chunk_instance.chunk_fpath
+		self.chunk_instance = chunk_instance
+		self.chunk_size =     chunk_instance.chunk_array.chunk_size
+		self.chunk_fpath =    chunk_instance.chunk_fpath
 
 		self.declared_hash_hex = declared_hash_hex
 
@@ -78,7 +82,7 @@ class WaferFileUploadChunkWriter(NamedPrint):
 			self.chunk_fpath.unlink(missing_ok=True)
 			self.write_journal({
 				'okay_mate': False,
-				'descr':     str(e_val),
+				'descr':     str_exception(e_val),
 			})
 			return
 
@@ -202,7 +206,6 @@ class WaferFileUploadChunkInstance(NamedPrint):
 
 class WaferFileUploadChunkArray(NamedPrint):
 	DEFAULT_LOCK_TIMEOUT_S = 6.9
-
 
 	def __init__(self, upload_instance, chunks_dir, chunk_size, chunk_amount):
 		self.upload_instance = upload_instance
@@ -352,32 +355,29 @@ class WaferFileUploadChunkArray(NamedPrint):
 						fbuf.write(chunk)
 
 	def count_retries(self):
-		with self.upload_instance.edit_db() as dba:
+		with self.upload_instance.edit_db(False) as dba:
 			return dba.count_retries() or 0
 
 
-	def __enter__(self):
+	def lock(self, timeout=None):
 		return file_lock(
 			self.lock_fpath,
-			self.DEFAULT_LOCK_TIMEOUT_S
+			timeout or self.DEFAULT_LOCK_TIMEOUT_S
 		)
-
-	def __exit__(self, e_type, e_val, e_trace):
-		pass
 
 
 
 class WaferFileUploadInstance(NamedPrint):
-	DEFAULT_CHUNK_SIZE_MB = (1024**2) * 10
-	DEFAULT_MAX_RETRIES = 69
-
-	def __init__(self, uploads_dir, upload_id):
-		self.uploads_dir = uploads_dir
+	def __init__(self, upsys, upload_id, clocked_db=None):
+		self.upsys = upsys
 		self.upload_id = str(upload_id)
 
-		self.root_dir = self.uploads_dir / self.upload_id
+		self.clocked_db = clocked_db
 
-		self._chunks_dpath = None
+		self.root_dir = self.upsys.uploads_dir / self.upload_id
+		self.db_fpath = self.root_dir / 'upload_info.wafer'
+
+		self._chunks_dir = None
 		self._info_fpath = None
 
 		self._info_data = None
@@ -388,79 +388,23 @@ class WaferFileUploadInstance(NamedPrint):
 
 		self._chunk_array = None
 
-		self.db_con = None
-
-
-	@classmethod
-	def alloc(cls, uploads_dir, file_size, chunk_size=None):
-		for i in range(500):
-			upload_instance = cls(
-				uploads_dir,
-				uuid.uuid4(),
-			)
-			if not upload_instance.root_dir.is_dir():
-				upload_instance.root_dir.mkdir()
-				break
-		else:
-			cls.nprint(
-				'FATAL GLOBAL SYS FAIL: '
-				'Failed to generate random dir name for a file upload'
-			)
-			return False
-
-		with DBAUploadInstance(upload_instance.root_dir) as dba:
-			dba.spawn()
-
-			dba.apply_params({
-				'chunk_size': max(
-					(chunk_size or cls.DEFAULT_CHUNK_SIZE_MB),
-
-					# Has to be any positive int
-					8192
-				),
-				'chunk_amount': max(
-					math.ceil(
-						file_size / (chunk_size or cls.DEFAULT_CHUNK_SIZE_MB)
-					),
-
-					# Make sure it's not negative
-					0
-				),
-				'allocated_tstamp': unix_now(),
-				'max_retries':      cls.DEFAULT_MAX_RETRIES,
-			})
-
-		return upload_instance
-
-	@classmethod
-	def retrieve(cls, uploads_dir, upload_id):
-		upload_instance = cls(
-			uploads_dir, upload_id
-		)
-
-		if upload_instance.root_dir.is_dir():
-			return upload_instance
-		else:
-			return None
-
-
 	@property
-	def chunks_dpath(self):
-		if self._chunks_dpath != None:
-			return self._chunks_dpath
+	def chunks_dir(self):
+		if self._chunks_dir != None:
+			return self._chunks_dir
 
-		self._chunks_dpath = self.root_dir / 'chunks'
+		self._chunks_dir = self.root_dir / 'chunks'
 
-		self._chunks_dpath.mkdir(exist_ok=True)
+		self._chunks_dir.mkdir(exist_ok=True)
 
-		return self._chunks_dpath
+		return self._chunks_dir
 
 	@property
 	def info_data(self):
 		if self._info_data != None:
 			return self._info_data
 
-		with DBAUploadInstance(self.root_dir) as dba:
+		with self.edit_db(False) as dba:
 			self._info_data = dba.list_params()
 
 		return self._info_data
@@ -490,7 +434,7 @@ class WaferFileUploadInstance(NamedPrint):
 
 		self._chunk_array = WaferFileUploadChunkArray(
 			self,
-			self.chunks_dpath,
+			self.chunks_dir,
 			self.chunk_size,
 			self.chunk_amount,
 		)
@@ -507,30 +451,96 @@ class WaferFileUploadInstance(NamedPrint):
 		return self._allocated_tstamp
 
 
-	def edit_db(self):
-		return DBAUploadInstance(
-			self.root_dir,
-			self.db_con
-		)
-
 	def write_journal(self, data):
 		try:
-			with self.edit_db() as dba:
-				self._info_data = dba.write_journal(data)
+			with self.edit_db(True) as dba:
+				dba.write_journal(data)
 		except Exception as e:
 			self.nprint('Failed to write journal record:')
 			print_exception_framed(e)
 
-
 	@contextlib.contextmanager
-	def db_connect(self):
-		with DBAUploadInstance(self.root_dir) as dba:
-			self.db_con = dba.db_con
-			yield dba
+	def edit_db(self, auto_commit=True):
+		if self.clocked_db:
+			with self.clocked_db.con(self.db_fpath, auto_commit) as dbcon:
+				with DBAUploadInstance(dbcon) as dba:
+					yield dba
+		else:
+			with BasicDBConnection(self.db_fpath) as dbcon:
+				with DBAUploadInstance(dbcon) as dba:
+					yield dba
 
-		self.db_con = None
+					if auto_commit:
+						dbcon.commit()
 
 
+
+class WaferChunkedUploads(NamedPrint):
+	MIN_CHUNK_SIZE_B = 8192
+	DEFAULT_CHUNK_SIZE_MB = (1024**2) * 10
+	DEFAULT_MAX_RETRIES = 69
+
+	def __init__(self, uploads_dir, clocked_db=None):
+		self.uploads_dir = uploads_dir
+		self.clocked_db = clocked_db
+
+	def alloc(self, file_size, chunk_size=None):
+		for i in range(500):
+			upload_instance = WaferFileUploadInstance(
+				self,
+				uuid.uuid4(),
+				clocked_db=self.clocked_db
+			)
+			if not upload_instance.root_dir.is_dir():
+				upload_instance.root_dir.mkdir()
+				break
+		else:
+			self.nprint(
+				'FATAL GLOBAL SYS FAIL: '
+				'Failed to generate random dir name for a file upload'
+			)
+			return None
+
+		DBAUploadInstance.spawn(upload_instance.root_dir)
+
+		with upload_instance.edit_db(True) as dba:
+			chunk_size = int(
+				chunk_size or self.DEFAULT_CHUNK_SIZE_MB
+			)
+
+			dba.apply_params({
+				'chunk_size': max(
+					chunk_size,
+
+					# Has to be any positive int
+					self.MIN_CHUNK_SIZE_B
+				),
+				'chunk_amount': max(
+					math.ceil(
+						file_size / chunk_size
+					),
+
+					# Make sure it's not negative
+					1
+				),
+				'allocated_tstamp': unix_now(),
+				'max_retries':      self.DEFAULT_MAX_RETRIES,
+				'declared_fsize':   file_size,
+			})
+
+		return upload_instance
+
+	def retrieve(self, upload_id):
+		upload_instance = WaferFileUploadInstance(
+			self,
+			upload_id,
+			clocked_db=self.clocked_db
+		)
+
+		if upload_instance.root_dir.is_dir():
+			return upload_instance
+		else:
+			return None
 
 
 
