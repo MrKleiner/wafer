@@ -5,7 +5,10 @@ import fnmatch
 from .wafer_util import *
 from .wafer_exceptions import *
 
-from .wafer_dbsys import DBAUserData
+from .wafer_dbsys import (
+	DBAUserData,
+	BasicDBConnection,
+)
 
 from wcmatch import pathlib as wcmatch_pathlib
 from pathlib import Path
@@ -23,7 +26,7 @@ class WaferUserCredentials(NamedPrint):
 		'failed_auth_attempts',
 	)
 
-	def __init__(self, userid, wafer_acl, data):
+	def __init__(self, wafer_acl, userid, data):
 		self.userid = userid
 		self.wafer_acl = wafer_acl
 
@@ -33,9 +36,9 @@ class WaferUserCredentials(NamedPrint):
 		self._paused = data['paused']
 		self._sugmar = data['sugmar']
 
-		self._created_tstamp =       data.get('created_tstamp', None)
-		self._descr =                data.get('descr', None)
-		self._failed_auth_attempts = data.get('failed_auth_attempts', 0)
+		self._created_tstamp =       data['created_tstamp']
+		self._descr =                data['descr']
+		self._failed_auth_attempts = data['failed_auth_attempts'] or 0
 
 		self.batching = False
 
@@ -87,7 +90,7 @@ class WaferUserCredentials(NamedPrint):
 				"""(No, it can't be this long)"""
 			)
 
-		with self.wafer_acl.edit_db() as acl_db:
+		with self.wafer_acl.edit_db(not self.batching) as acl_db:
 			if acl_db.ta_profiles.select_generic_one('login', login):
 				raise WaferDisagrees(
 					f'The new login (>{login}<) already exists '
@@ -98,9 +101,6 @@ class WaferUserCredentials(NamedPrint):
 				('userid', self.userid ),
 				('login',  login       ),
 			)
-
-			if not self.batching:
-				acl_db.db_con.commit()
 
 		self._login = login
 
@@ -120,7 +120,7 @@ class WaferUserCredentials(NamedPrint):
 				"""(No, you're not allowed to suck ass)"""
 			)
 
-		with self.wafer_acl.edit_db() as acl_db:
+		with self.wafer_acl.edit_db(not self.batching) as acl_db:
 			# if acl_db.ta_profiles.select_generic_one('pswd', pswd):
 			# 	raise WaferDisagrees(
 			# 		f'The new password (>{pswd}<) already exists '
@@ -129,17 +129,14 @@ class WaferUserCredentials(NamedPrint):
 
 			# Update password
 			acl_db.ta_profiles.update_generic(
-				('userid', self.userid),
-				('pswd', pswd),
+				('userid', self.userid ),
+				('pswd',   pswd        ),
 			)
 
 			# Invalidate tokens
 			acl_db.ta_tokens.delete_generic(
 				'userid', self.userid
 			)
-
-			if not self.batching:
-				acl_db.db_con.commit()
 
 		self._pswd = pswd
 
@@ -153,14 +150,11 @@ class WaferUserCredentials(NamedPrint):
 				'is longer than 3KB... (a short fucking novel it is)'
 			)
 
-		with self.wafer_acl.edit_db() as acl_db:
+		with self.wafer_acl.edit_db(not self.batching) as acl_db:
 			acl_db.ta_profiles.update_generic(
-				('userid', self.userid),
-				('descr', descr),
+				('userid', self.userid ),
+				('descr',  descr       ),
 			)
-
-			if not self.batching:
-				acl_db.db_con.commit()
 
 		self._descr = descr
 
@@ -168,14 +162,11 @@ class WaferUserCredentials(NamedPrint):
 	def sugmar(self, sugmar):
 		sugmar = bool(sugmar)
 
-		with self.wafer_acl.edit_db() as acl_db:
+		with self.wafer_acl.edit_db(not self.batching) as acl_db:
 			acl_db.ta_profiles.update_generic(
 				('userid', self.userid ),
 				('sugmar', sugmar      ),
 			)
-
-			if not self.batching:
-				acl_db.db_con.commit()
 
 		self._sugmar = sugmar
 
@@ -183,14 +174,11 @@ class WaferUserCredentials(NamedPrint):
 	def paused(self, paused):
 		paused = bool(paused)
 
-		with self.wafer_acl.edit_db() as acl_db:
+		with self.wafer_acl.edit_db(not self.batching) as acl_db:
 			acl_db.ta_profiles.update_generic(
 				('userid', self.userid ),
 				('paused', paused      ),
 			)
-
-			if not self.batching:
-				acl_db.db_con.commit()
 
 		self._paused = paused
 
@@ -198,29 +186,29 @@ class WaferUserCredentials(NamedPrint):
 	def failed_auth_attempts(self, amount):
 		amount = int(amount)
 
-		with self.wafer_acl.edit_db() as acl_db:
+		with self.wafer_acl.edit_db(not self.batching) as acl_db:
 			acl_db.ta_profiles.update_generic(
 				('userid',               self.userid ),
 				('failed_auth_attempts', amount      ),
 			)
 
-			if not self.batching:
-				acl_db.db_con.commit()
-
 		self._failed_auth_attempts = amount
 
 
 	def update(self, data_dict):
+		if not data_dict:
+			return
+
 		self.batching = True
 
 		try:
-			for key, val in (data_dict or {}).items():
+			for key, val in data_dict.items():
 				if not (key in self.ALLOWED_PROP_ARRAY):
 					continue
 
 				setattr(self, key, val)
 
-			with self.wafer_acl.edit_db() as acl_db:
+			with self.wafer_acl.edit_db(False) as acl_db:
 				acl_db.db_con.commit()
 		finally:
 			self.batching = False
@@ -282,6 +270,14 @@ class WaferMaskInstance(NamedPrint):
 		return self._raw_text
 
 	@property
+	def syntax(self):
+		return self._syntax
+
+	@property
+	def descr(self):
+		return self._descr
+
+	@property
 	def perm_view(self):
 		return self._perm_view
 
@@ -293,94 +289,67 @@ class WaferMaskInstance(NamedPrint):
 	def perm_mkdir(self):
 		return self._perm_mkdir
 
-	@property
-	def syntax(self):
-		return self._syntax
-
-	@property
-	def descr(self):
-		return self._descr
-
-
-	@perm_view.setter
-	def perm_view(self, val):
-		self._perm_view = int(val)
-
-		with self.wafer_acl.edit_db() as acl_db:
-			acl_db.ta_masks.update_generic(
-				('mask_id',    self.mask_id    ),
-				('perm_view',  self._perm_view ),
-			)
-
-			if not self.batching:
-				acl_db.db_con.commit()
-
-	@perm_mkfile.setter
-	def perm_mkfile(self, val):
-		self._perm_mkfile = int(val)
-
-		with self.wafer_acl.edit_db() as acl_db:
-			acl_db.ta_masks.update_generic(
-				('mask_id',     self.mask_id      ),
-				('perm_mkfile', self._perm_mkfile ),
-			)
-
-			if not self.batching:
-				acl_db.db_con.commit()
-
-	@perm_mkdir.setter
-	def perm_mkdir(self, val):
-		self._perm_mkdir = int(val)
-
-		with self.wafer_acl.edit_db() as acl_db:
-			acl_db.ta_masks.update_generic(
-				('mask_id',    self.mask_id     ),
-				('perm_mkdir', self._perm_mkdir ),
-			)
-
-			if not self.batching:
-				acl_db.db_con.commit()
-
 
 	@raw_text.setter
 	def raw_text(self, val):
 		self._wcard_array = None
 		self._raw_text = str(val or '')
 
-		with self.wafer_acl.edit_db() as acl_db:
+		with self.wafer_acl.edit_db(not self.batching) as acl_db:
 			acl_db.ta_masks.update_generic(
 				('mask_id',    self.mask_id   ),
 				('text_lines', self._raw_text ),
 			)
 
-			if not self.batching:
-				acl_db.db_con.commit()
-
 	@syntax.setter
 	def syntax(self, val):
 		self._syntax = int(val or 0)
 
-		with self.wafer_acl.edit_db() as acl_db:
+		with self.wafer_acl.edit_db(not self.batching) as acl_db:
 			acl_db.ta_masks.update_generic(
 				('mask_id',    self.mask_id ),
 				('syntax',     self._syntax ),
 			)
 
-			if not self.batching:
-				acl_db.db_con.commit()
-
 	@descr.setter
 	def descr(self, val):
 		self._descr = str(val or '')
 
-		with self.wafer_acl.edit_db() as acl_db:
+		with self.wafer_acl.edit_db(not self.batching) as acl_db:
 			acl_db.ta_masks.update_generic(
 				('mask_id',    self.mask_id ),
 				('descr',      self._descr  ),
 			)
 
-			if not self.batching:
-				acl_db.db_con.commit()
+	@perm_view.setter
+	def perm_view(self, val):
+		self._perm_view = int(val)
+
+		with self.wafer_acl.edit_db(not self.batching) as acl_db:
+			acl_db.ta_masks.update_generic(
+				('mask_id',    self.mask_id    ),
+				('perm_view',  self._perm_view ),
+			)
+
+	@perm_mkfile.setter
+	def perm_mkfile(self, val):
+		self._perm_mkfile = int(val)
+
+		with self.wafer_acl.edit_db(not self.batching) as acl_db:
+			acl_db.ta_masks.update_generic(
+				('mask_id',     self.mask_id      ),
+				('perm_mkfile', self._perm_mkfile ),
+			)
+
+	@perm_mkdir.setter
+	def perm_mkdir(self, val):
+		self._perm_mkdir = int(val)
+
+		with self.wafer_acl.edit_db(not self.batching) as acl_db:
+			acl_db.ta_masks.update_generic(
+				('mask_id',    self.mask_id     ),
+				('perm_mkdir', self._perm_mkdir ),
+			)
 
 
 	def check_path(self, tgt_path):
@@ -405,16 +374,19 @@ class WaferMaskInstance(NamedPrint):
 		return False
 
 	def update(self, data_dict):
+		if not data_dict:
+			return
+
 		self.batching = True
 
 		try:
-			for key, val in (data_dict or {}).items():
+			for key, val in data_dict.items():
 				if not (key in self.ALLOWED_PROP_ARRAY):
 					continue
 
 				setattr(self, key, val)
 
-			with self.wafer_acl.edit_db() as acl_db:
+			with self.wafer_acl.edit_db(False) as acl_db:
 				acl_db.db_con.commit()
 		finally:
 			self.batching = False
@@ -422,7 +394,7 @@ class WaferMaskInstance(NamedPrint):
 
 
 class WaferUserMasks(NamedPrint):
-	def __init__(self, userid, wafer_acl):
+	def __init__(self, wafer_acl, userid):
 		self.userid = userid
 		self.wafer_acl = wafer_acl
 
@@ -433,7 +405,7 @@ class WaferUserMasks(NamedPrint):
 		if self._mask_array != None:
 			return self._mask_array
 
-		with self.wafer_acl.edit_db() as acl_db:
+		with self.wafer_acl.edit_db(False) as acl_db:
 			self._mask_array = acl_db.pull_masks(
 				self.userid
 			)
@@ -480,13 +452,11 @@ class WaferUserMasks(NamedPrint):
 	def update(self, mask_id_array):
 		self._mask_array = None
 
-		with self.wafer_acl.edit_db() as acl_db:
+		with self.wafer_acl.edit_db(True) as acl_db:
 			self._mask_array = acl_db.apply_masks(
 				self.userid,
 				mask_id_array,
 			)
-
-			acl_db.db_con.commit()
 
 
 
@@ -503,6 +473,7 @@ class WaferUserInstance(NamedPrint):
 
 		self._creds = None
 		self._masks = None
+		self._tokens = None
 
 	@property
 	def creds(self):
@@ -511,14 +482,16 @@ class WaferUserInstance(NamedPrint):
 
 		self._creds = False
 
-		with self.wafer_acl.edit_db() as acl_db:
+		with self.wafer_acl.edit_db(False) as acl_db:
 			user_creds = acl_db.ta_profiles.select_generic_one(
 				'userid', self.userid
 			)
 
 		if user_creds:
 			self._creds = WaferUserCredentials(
-				self.userid, self.wafer_acl, user_creds
+				self.wafer_acl,
+				self.userid,
+				user_creds,
 			)
 
 		return self._creds
@@ -528,14 +501,33 @@ class WaferUserInstance(NamedPrint):
 		if self._masks:
 			return self._masks
 
-		self._masks = WaferUserMasks(self.userid, self.wafer_acl)
+		self._masks = WaferUserMasks(self.wafer_acl, self.userid)
 
 		return self._masks
+
+	@property
+	def tokens(self):
+		if self._tokens != None:
+			return self._tokens
+
+		unow = unix_now()
+
+		with self.wafer_acl.edit_db(False) as acl_db:
+			self._tokens = tuple(
+				t['token_data'] for t in acl_db.ta_tokens.select_generic_all(
+					'userid', self.userid
+				)
+
+				if (t['expires_tstamp'] > unow)
+			)
+
+		return self._tokens
+
 
 	def apply_masks(self, mask_id_array):
 		self._masks = None
 
-		with self.wafer_acl.edit_db() as acl_db:
+		with self.wafer_acl.edit_db(True) as acl_db:
 			acl_db.ta_mask_linkage.delete_generic(
 				'userid', self.userid
 			)
@@ -547,8 +539,6 @@ class WaferUserInstance(NamedPrint):
 					'idx':     idx,
 				})
 
-			acl_db.db_con.commit()
-
 
 
 class WaferACL(NamedPrint):
@@ -557,14 +547,18 @@ class WaferACL(NamedPrint):
 		self.clocked_db = clocked_db
 
 	@contextlib.contextmanager
-	def edit_db(self):
+	def edit_db(self, auto_commit=True):
 		if self.clocked_db:
-			with self.clocked_db.con(self.db_fpath) as dbcon:
-				with DBAUserData(self.db_fpath.parent, dbcon) as dba:
+			with self.clocked_db.con(self.db_fpath, auto_commit) as dbcon:
+				with DBAUserData(dbcon) as dba:
 					yield dba
 		else:
-			with DBAUserData(self.db_fpath.parent) as dba:
-				yield dba
+			with BasicDBConnection(self.db_fpath) as dbcon:
+				with DBAUserData(dbcon) as dba:
+					yield dba
+
+					if auto_commit:
+						dbcon.commit()
 
 	def pull_user(self, userid=None, login=None):
 		return WaferUserInstance(
@@ -573,13 +567,13 @@ class WaferACL(NamedPrint):
 		)
 
 	def auth_user(self, login, pswd):
-		with self.edit_db() as acl_db:
+		with self.edit_db(False) as acl_db:
 			user_data = acl_db.ta_profiles.select_generic_one(
 				'login', login
 			)
 
 		if not user_data:
-			return (False, None)
+			return (False, None, None)
 
 		wafer_user = WaferUserInstance(
 			self,
@@ -588,25 +582,26 @@ class WaferACL(NamedPrint):
 
 		if wafer_user.creds.pswd != pswd:
 			wafer_user.creds.failed_auth_attempts += 1
-			return (False, wafer_user)
+			return (False, wafer_user, None)
 
 		wafer_user.creds.failed_auth_attempts = 0
 
-		return (True, wafer_user)
+		with self.edit_db(True) as acl_db:
+			granted_token = acl_db.spawn_token(wafer_user.userid)
+
+		return (True, wafer_user, granted_token)
 
 	def create_user(self, login, pswd):
 		userid = str(uuid.uuid4())
 
 		try:
-			with self.edit_db() as acl_db:
+			with self.edit_db(True) as acl_db:
 				acl_db.ta_profiles.insert_generic({
 					'userid': userid,
 					'login': str(uuid.uuid4()),
 					'pswd':  str(uuid.uuid4()),
 					'created_tstamp': unix_now(),
 				})
-
-				acl_db.db_con.commit()
 
 			user_data = WaferUserInstance(
 				self,
@@ -622,18 +617,16 @@ class WaferACL(NamedPrint):
 		except Exception as e:
 			print_exception_framed(e)
 
-			with self.edit_db() as acl_db:
+			with self.edit_db(True) as acl_db:
 				acl_db.ta_profiles.delete_generic(
 					'userid', userid
 				)
-
-				acl_db.db_con.commit()
 
 			raise e
 
 	def alloc_masks(self, amount=1):
 		mask_array = []
-		with self.edit_db() as acl_db:
+		with self.edit_db(True) as acl_db:
 			for _ in range(amount):
 				mask_array.append(
 					WaferMaskInstance(
@@ -641,8 +634,6 @@ class WaferACL(NamedPrint):
 						acl_db.ta_masks.insert_returning(),
 					)
 				)
-
-			acl_db.db_con.commit()
 
 		return mask_array
 

@@ -7,27 +7,27 @@
 
 CREATE TABLE IF NOT EXISTS profiles (
 	-- 5360bfc5-ad70-4314-8f2c-84330c02be1a
-	userid         TEXT NOT NULL UNIQUE PRIMARY KEY,
+	userid  TEXT NOT NULL UNIQUE PRIMARY KEY,
 
 	-- admin
-	login          TEXT NOT NULL UNIQUE,
+	login   TEXT NOT NULL COLLATE NOCASE UNIQUE,
 	-- 1
-	pswd           TEXT NOT NULL,
+	pswd    TEXT NOT NULL,
 
 	-- Paused accounts can't do shit.
 	-- Not even login into the system.
 	-- As if this account doesn't even exist...
-	paused         BOOLEAN NOT NULL DEFAULT 0,
+	paused  BOOLEAN NOT NULL DEFAULT 0,
 
-	-- WOULD YOU BELIEVE THAT I'VE ALREADY REACHED THAT CONCLUSION ?!
-	sugmar         BOOLEAN NOT NULL DEFAULT 0,
+	-- SUGMAR SEE MY COCK
+	sugmar  BOOLEAN NOT NULL DEFAULT 0,
+
+	-- Fuck you all
+	failed_auth_attempts INTEGER NOT NULL DEFAULT 0,
 
 	-- User creation date as unix timestamp.
 	-- Automated, optional
 	created_tstamp INTEGER,
-
-	-- Fuck you all
-	failed_auth_attempts INTEGER NOT NULL DEFAULT 0,
 
 	-- Short description, optional
 	descr TEXT
@@ -60,8 +60,9 @@ CREATE TABLE IF NOT EXISTS ip_table (
 	ip      TEXT NOT NULL,
 	tstamp  INTEGER,
 
-	-- 0 = login ok
-	-- 1 = login fail
+	-- 0 = auth ok
+	-- 1 = auth fail
+	-- 2 = spotted after already authed
 	reason  INTEGER,
 
 	FOREIGN KEY (userid)
@@ -73,7 +74,9 @@ CREATE TABLE IF NOT EXISTS ip_table (
 
 
 -- This table is needed to tie uploads to users,
--- so that they can resume them
+-- so that they can resume them.
+-- NOT ownership database.
+-- ONLY used for resuming interrupted uploads.
 CREATE TABLE IF NOT EXISTS uploads (
 	userid    TEXT NOT NULL,
 
@@ -87,12 +90,14 @@ CREATE TABLE IF NOT EXISTS uploads (
 	-- 4 = upload done, but in the time it took the upload to finish - 
 	--     something has changed and now the "desired_relpath" is invalid or some shit...
 	--     (Basically, fatal failure of writing uploaded data to the desired filepath)
-	-- 5 = the client forcefully refused continuing this upload
+	-- 5 = the client forcefully refused to continue this upload
 	-- 6 = irreversible fatal server error
+	--     (unknown python exception or some shit)
 	status    INTEGER NOT NULL,
 
-	-- Desired upload path, relative to root
-	-- /fuck/shit/pootis.mp4
+	-- Desired upload path, relative to root.
+	-- (/hdd/ctf_haarp +) /fuck/shit/pootis.mp4
+	-- (wfs_relpath)
 	desired_relpath TEXT,
 
 	-- At what point this upload ended forever, irreversibly.

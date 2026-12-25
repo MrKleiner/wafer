@@ -6,6 +6,7 @@ import time
 
 from .jag.jag_util import (
 	print_exception_framed,
+	FasterTimerSched,
 	NamedPrint,
 	TDict,
 )
@@ -19,6 +20,25 @@ try:
 	import fcntl
 except ImportError:
 	fcntl = None
+
+
+
+S_MINUTE = 60
+S_HOUR =  S_MINUTE * 60
+S_DAY =   S_HOUR * 24
+S_WEEK =  S_DAY * 7
+S_MONTH = S_DAY * 30
+S_YEAR =  S_DAY * 365
+
+S_2DAYS = S_DAY * 2
+S_3DAYS = S_DAY * 3
+S_4DAYS = S_DAY * 4
+S_5DAYS = S_DAY * 5
+
+S_2MINUTES = S_MINUTE * 2
+S_3MINUTES = S_MINUTE * 3
+S_4MINUTES = S_MINUTE * 4
+S_5MINUTES = S_MINUTE * 5
 
 
 

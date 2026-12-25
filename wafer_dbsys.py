@@ -3,6 +3,9 @@ import contextlib
 import json
 import zlib
 import base64
+import threading
+import time
+import secrets
 
 from pathlib import Path
 
@@ -26,10 +29,8 @@ class BasicDBConnection(NamedPrint):
 		'PRAGMA busy_timeout = 6967;',
 	)
 
-	def __init__(self, dbpath, reuse=None):
+	def __init__(self, dbpath, auto_commit=False):
 		self.dbpath = dbpath
-
-		self.reuse = reuse
 
 		self._connection = None
 		self._begin = None
@@ -42,6 +43,8 @@ class BasicDBConnection(NamedPrint):
 
 		self._fetchone = None
 		self._fetchall = None
+
+		self.auto_commit = auto_commit
 
 	@staticmethod
 	def _empty(*args, **kwargs):
@@ -66,10 +69,23 @@ class BasicDBConnection(NamedPrint):
 			cur.close()
 
 	@classmethod
-	def db_html(cls, db_fpath, tplate_dir, tables):
+	def db_html(cls, db_fpath, tplate_dir, tables=None):
 		result_data = []
 
 		with cls(db_fpath) as dbcon:
+			if not tables:
+				tables = tuple(
+					row[0] for row in
+
+					dbcon.exec("""
+						SELECT name
+						FROM sqlite_schema
+						WHERE type = 'table'
+							AND name NOT LIKE 'sqlite_%'
+					""")
+					.fetchall()
+				)
+
 			for table_id in tables:
 				tdata = {
 					'tname': table_id,
@@ -130,13 +146,12 @@ class BasicDBConnection(NamedPrint):
 		if self._connection:
 			return self._connection
 
-		if self.reuse:
-			self._connection = self.reuse.connection
-			return self._connection
-
 		sqlite3.register_converter('BOOLEAN', convert_boolean)
 
-		self._connection = sqlite3.connect(str(self.dbpath))
+		self._connection = sqlite3.connect(
+			str(self.dbpath),
+			check_same_thread=False,
+		)
 		self._connection.row_factory = sqlite3.Row
 
 		for cmd in self.PRAGMA:
@@ -216,34 +231,113 @@ class BasicDBConnection(NamedPrint):
 
 
 	def finish(self, e_type, e_value, e_traceback):
-		try:
-			if self._connection:
-				if e_type is None:
-					self._connection.commit()
-				else:
-					if issubclass(e_type, sqlite3.Error):
-						print('SQLITE FATAL:', e_value)
+		if self._connection and e_type and issubclass(e_type, sqlite3.Error):
+			self._connection.rollback()
+			self.close()
 
-					self._connection.rollback()
-		finally:
-			if not self.reuse:
-				self.close()
-
-			if self.reuse and self._cursor_obj:
-				try:
-					self._cursor_obj.close()
-				except Exception as e:
-					print_exception_framed(e)
-
-
-		return False
-
+		if self._connection and self.auto_commit:
+			self._connection.commit()
 
 	def __enter__(self):
 		return self
 
 	def __exit__(self, *args):
 		self.finish(*args)
+
+
+
+class WaferClockedDB(NamedPrint):
+	DEFAULT_DB_TIMEOUT_S = 15.000
+
+	def __init__(self, timer=None):
+		self._timer = timer or threading.Timer
+		self.con_dict = TDict()
+
+	def timer(self, *args, **kwargs):
+		timer = self._timer(*args, **kwargs)
+		timer.start()
+		return timer
+
+	def close_db(self, tgt_key):
+		self.nprint('Closing DB on timeout', tgt_key)
+
+		with self.con_dict.edit() as con_dict:
+			if not (tgt_key in con_dict):
+				return
+
+			db_con, th_lock = con_dict[tgt_key]
+			del con_dict[tgt_key]
+
+		with th_lock:
+			db_con.close()
+
+	def spawn(self, tgt_fpath):
+		tgt_fpath = str(tgt_fpath)
+
+		with self.con_dict.edit() as con_dict:
+			if not (tgt_fpath in con_dict):
+				# self.nprint('SPAWNING DB CONNECTION ------------------')
+
+				con_dict[tgt_fpath] = (
+					BasicDBConnection(tgt_fpath),
+					threading.Lock(),
+				)
+
+				self.timer(
+					self.DEFAULT_DB_TIMEOUT_S,
+					self.close_db,
+					args=(
+						tgt_fpath,
+					)
+				)
+
+			return con_dict[tgt_fpath]
+
+	@contextlib.contextmanager
+	def con(self, tgt_fpath, auto_commit=False):
+		db_con, th_lock = self.spawn(tgt_fpath)
+
+		try:
+			with th_lock:
+				yield db_con
+
+				if auto_commit:
+					db_con.commit()
+		except sqlite3.Error as e:
+			try:
+				db_con.rollback()
+			except:
+				pass
+
+			self.close_db(tgt_fpath)
+
+			raise e
+
+
+
+class DBTableActions(NamedPrint):
+	TABLE_ACTIONS = ()
+
+	def __enter__(self):
+		for table_id in self.TABLE_ACTIONS:
+			setattr(
+				self,
+				f'ta_{table_id}',
+				DBActionsGeneric(
+					table_id,
+					self.db_con
+				)
+			)
+
+		return self
+
+	def __exit__(self, e_type, e_val, e_trace):
+		for table_id in self.TABLE_ACTIONS:
+			setattr(
+				self,
+				f'ta_{table_id}',
+				None
+			)
 
 
 
@@ -265,10 +359,16 @@ class DBActionsGeneric:
 		WHERE %search_col = ?;
 	"""
 
+
 	Q_INSERT_GENERIC = """
 		INSERT OR IGNORE INTO %table (%COLS)
 		VALUES (%VALS);
 	"""
+
+	Q_INSERT_GENERIC_EMPTY = """
+		INSERT OR IGNORE INTO %table DEFAULT VALUES
+	"""
+
 
 	Q_INSERT_RETURNING = """
 		INSERT OR IGNORE INTO %table (%COLS)
@@ -280,6 +380,7 @@ class DBActionsGeneric:
 		INSERT OR IGNORE INTO %table DEFAULT VALUES
 		RETURNING *;
 	"""
+
 
 	def __init__(self, table, db_con):
 		self.table = table
@@ -334,7 +435,10 @@ class DBActionsGeneric:
 			(search_val,)
 		)
 
-	def insert_generic(self, data):
+	def insert_generic(self, data=None):
+		if not data:
+			return self.db_con.exec(self.Q_INSERT_GENERIC_EMPTY)
+
 		keys = data.keys()
 
 		self.db_con.exec(
@@ -367,7 +471,7 @@ class DBActionsGeneric:
 
 
 
-class DBAUploadInstance(NamedPrint):
+class DBAUploadInstance(DBTableActions):
 	SCHEME_FPATH = THISDIR / 'upload_instance.sql'
 
 	Q_COUNT_MAX_RETRIES = """
@@ -381,7 +485,7 @@ class DBAUploadInstance(NamedPrint):
 		SELECT * FROM kv_params;
 	"""
 
-	TYPE_MAP = (
+	TYPE_MAP_F = (
 		int,
 		str,
 		None,
@@ -393,61 +497,28 @@ class DBAUploadInstance(NamedPrint):
 		lambda _: _,
 	)
 
-	def __init__(self, parent_dir, db_con=None):
-		self.parent_dir = parent_dir
-		self.db_fpath = self.parent_dir / 'upload_info.wafer'
+	TABLE_ACTIONS = (
+		'kv_params',
+		'journal',
+	)
 
-		self.ta_kv_params = None
-		self.ta_journal = None
+	def __init__(self, db_con):
+		self.db_con = db_con
 
-		self.reuse_db_con = db_con
-		self.db_con = None
-
-	def __enter__(self):
-		self.db_con = self.reuse_db_con or BasicDBConnection(self.db_fpath)
-
-		self.ta_kv_params = DBActionsGeneric(
-			'kv_params',
-			self.db_con,
-		)
-
-		self.ta_journal = DBActionsGeneric(
-			'journal',
-			self.db_con,
-		)
-
-		return self
-
-	def __exit__(self, *args):
-		if not self.reuse_db_con:
-			self.db_con.finish(*args)
-
-			self.ta_kv_params = None
-			self.ta_journal = None
-			self.db_con = None
-			self.reuse_db_con = None
-		else:
-			self.db_con.commit()
-
-	def spawn(self):
-		if self.db_con:
-			self.db_con.exec_script(
-				self.SCHEME_FPATH.read_text()
-			)
-			return
-
-		with BasicDBConnection(self.db_fpath) as dbcon:
+	@classmethod
+	def spawn(cls, parent_dir):
+		with BasicDBConnection(parent_dir / 'upload_info.wafer', True) as dbcon:
 			dbcon.exec_script(
-				self.SCHEME_FPATH.read_text()
+				cls.SCHEME_FPATH.read_text()
 			)
 
 	def apply_params(self, prms):
-		for p_k, p_v in prms.items():
+		for p_k, p_v in (prms or {}).items():
 			self.ta_kv_params.delete_generic('p_k', p_k)
 			self.ta_kv_params.insert_generic({
 				'p_k': str(p_k),
 				'p_v': str(p_v),
-				'p_t': self.TYPE_MAP.index(type(p_v)),
+				'p_t': self.TYPE_MAP_F.index(type(p_v)),
 			})
 
 	def list_params(self):
@@ -468,7 +539,7 @@ class DBAUploadInstance(NamedPrint):
 
 
 
-class DBAUserData(NamedPrint):
+class DBAUserData(DBTableActions):
 	SCHEME_FPATH = THISDIR / 'acl_data.sql'
 
 	TABLE_ACTIONS = (
@@ -490,29 +561,14 @@ class DBAUserData(NamedPrint):
 		ORDER BY ml.idx ASC;
 	"""
 
-	def __init__(self, parent_dir, db_con=None):
-		self.parent_dir = parent_dir
-		self.db_fpath = self.parent_dir / 'acl.wafer'
+	def __init__(self, db_con):
+		self.db_con = db_con
 
-		self.reuse_db_con = db_con
-		self.db_con = None
-
-		self.ta_profiles =     None
-		self.ta_tokens =       None
-		self.ta_uploads =      None
-		self.ta_masks =        None
-		self.ta_mask_linkage = None
-
-	def spawn(self):
-		if self.db_con:
-			self.db_con.exec_script(
-				self.SCHEME_FPATH.read_text()
-			)
-			return
-
-		with BasicDBConnection(self.db_fpath) as dbcon:
+	@classmethod
+	def spawn(cls, parent_dir):
+		with BasicDBConnection(parent_dir / 'acl.wafer', True) as dbcon:
 			dbcon.exec_script(
-				self.SCHEME_FPATH.read_text()
+				cls.SCHEME_FPATH.read_text()
 			)
 
 	def pull_masks(self, userid=None):
@@ -537,35 +593,21 @@ class DBAUserData(NamedPrint):
 				'idx':     idx,
 			})
 
-		self.db_con.commit()
+	def spawn_token(self, userid, expires=None):
+		token_data = secrets.token_urlsafe(54)
 
-	def __enter__(self):
-		self.db_con = self.reuse_db_con or BasicDBConnection(self.db_fpath)
+		unow = unix_now()
 
-		for table_id in self.TABLE_ACTIONS:
-			setattr(
-				self,
-				f'ta_{table_id}',
-				DBActionsGeneric(
-					table_id,
-					self.db_con
-				)
-			)
+		self.ta_tokens.insert_generic({
+			'userid':         userid,
+			'token_data':     token_data,
+			'created_tstamp': unow,
+			'expires_tstamp': unow + (expires or S_YEAR),
+		})
 
-		return self
+		return token_data
 
-	def __exit__(self, e_type, e_value, e_traceback):
-		if not self.reuse_db_con:
-			self.db_con.finish(e_type, e_value, e_traceback)
 
-			for table_id in self.TABLE_ACTIONS:
-				setattr(
-					self,
-					f'ta_{table_id}',
-					None
-				)
 
-			self.reuse_db_con = None
-		else:
-			self.db_con.commit()
+
 
