@@ -78,7 +78,7 @@ class JagRouter(NamedPrint):
 				callback_cls = route_cls
 				break
 
-			if route_cls.USE_FNMATCH and fnmatch(req.query.path, route_wildcard):
+			if route_cls.USE_FNMATCH and fnmatch.fnmatch(req.query.path, route_wildcard):
 				callback_cls = route_cls
 				break
 
@@ -97,10 +97,11 @@ class JagRouter(NamedPrint):
 			callback_cls = self.handle_404
 
 		if callback_cls:
+			callback_cls = callback_cls()
+
 			for hname, hval in (callback_cls.SET_HEADERS or ()):
 				rsp.headers[hname] = hval
 
-			callback_cls = callback_cls()
 			if hasattr(callback_cls, 'jag_init'):
 				callback_cls.jag_init(req, rsp)
 

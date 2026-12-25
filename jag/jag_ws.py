@@ -38,6 +38,8 @@ class MinWSession:
 		self.input_wss_key = None
 		self.output_wss_key = None
 
+		self.jag_req = None
+
 		if resolve_immediately:
 			try:
 				self.resolve_handshake()
@@ -100,7 +102,7 @@ class MinWSession:
 			'rb', newline=b'\r\n', buffering=0
 		)
 
-		jag_req = JagRequest(
+		self.jag_req = JagRequest(
 			skt_rfile,
 
 			JagQuery.from_skt(skt_rfile),
@@ -117,7 +119,7 @@ class MinWSession:
 				base64.b64encode(
 					hashlib.sha1(
 						''.join((
-							jag_req.headers['sec-websocket-key'],
+							self.jag_req.headers['sec-websocket-key'],
 							'258EAFA5-E914-47DA-95CA-C5AB0DC85B11',
 						))
 						.encode()

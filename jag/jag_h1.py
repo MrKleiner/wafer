@@ -1,5 +1,6 @@
 import threading
 import urllib
+import contextlib
 
 from urllib.parse import unquote as url_unquote
 
@@ -25,18 +26,52 @@ def ERR_CON_RESET():
 	)
 
 
+
 class NULL:
 	pass
 
 
 
 class JagErrCode(Exception):
-	def __init__(self, message, code=500, fatal=True):
+	PRINT_MODES = (
+		'full',
+		'msg_only',
+		'none',
+		'code_only',
+	)
+
+	def __init__(self,
+		message,
+		code=500,
+		fatal=True,
+		content_type=None,
+		print_as='full'
+	):
 		super().__init__(message)
 		self.message = message
 		self.code = code
 		self.fatal = fatal
+		self.content_type = content_type
+		self.print_as = print_as if print_as in self.PRINT_MODES else 'full'
 
+	def print(self, nprint=None, req_query=None):
+		if self.print_as == 'full':
+			return print_exception_framed(self)
+
+		if self.print_as == 'msg_only':
+			return (nprint or print)(
+				'[JagErrCode]',
+				f'[{req_query.qstring}]' if req_query else '-',
+				self.code,
+				self.message
+			)
+
+		if self.print_as == 'code_only':
+			return (nprint or print)(
+				'[JagErrCode]',
+				f'[{req_query.qstring}]' if req_query else '-',
+				self.code,
+			)
 
 
 class JagHeaders(NamedPrint):
@@ -135,7 +170,7 @@ class JagHeaders(NamedPrint):
 		for hname, hvals in tuple(self.hdict.items()):
 			for hval in tuple(hvals):
 				buf.append(
-					HSEP_STR.join((hname, str(hval)))
+					HSEP_STR.join((str(hname), str(hval)))
 				)
 
 		buf.append('')
@@ -207,6 +242,7 @@ class JagQuery(NamedPrint):
 		method, path, protocol = qstring.split(' ')
 		parsed_url = urllib.parse.urlparse(path)
 
+		jag_query.qstring = qstring
 		jag_query.method = method
 		jag_query.path = urllib.parse.unquote(parsed_url.path)
 		jag_query.protocol = protocol
@@ -531,6 +567,30 @@ class JagReply(NamedPrint):
 		self.hwrite_locked = False
 
 		self._rsp_code = 200
+
+	@contextlib.contextmanager
+	def server_timing(self, metric_name, noprint=True):
+		metric_name = (
+			(metric_name or 'timing-generic')
+			.replace(',', '-')
+			.replace(' ', '-')
+			.replace('"', """'""")
+		)
+
+		with PerfTest(metric_name, noprint=noprint) as ptest:
+			yield ptest
+
+		if self.headers['server-timing']:
+			self.headers['server-timing'] += ','
+		else:
+			self.headers['server-timing'] = ''
+
+		self.headers['server-timing'] += (
+			f'{metric_name};'
+			f'dur={ptest.result_real};'
+			# f'desc="CPU: {ptest.result_cpu} | DIFF: {ptest.result_diff}"'
+			f'desc="DIFF: {ptest.result_diff}"'
+		)
 
 	@property
 	def rsp_code(self):
@@ -933,12 +993,13 @@ class JagSession(LifeRemaining, NamedPrint):
 	def spawn_reply(self):
 		reply = JagReply(self.skt_raw)
 
-		for hname, hval in (self.add_headers or {}).items():
-			reply.headers[hname] = str(hval)
+		if self.add_headers:
+			for hname, hval in self.add_headers.items():
+				reply.headers[hname] = str(hval)
 
 		return reply
 
-	def send_error(self, code=None, msg=None, err=None):
+	def send_error(self, code=None, msg=None, err=None, content_type=None):
 		try:
 			with self.skt_timeout(7.000):
 				err_reply = self.spawn_reply()
@@ -950,7 +1011,7 @@ class JagSession(LifeRemaining, NamedPrint):
 
 				err_reply.send_bytes(
 					str(msg or 'JAG FATAL').encode(),
-					'text/plain',
+					content_type or 'text/plain',
 				)
 		except Exception as e:
 			print_exception_framed(e)
@@ -974,6 +1035,10 @@ class JagSession(LifeRemaining, NamedPrint):
 					self.skt_rfile,
 					size_limit=self.hbuf_size_limit
 				)
+
+			headers['jag-skt-addr'] = ':'.join(
+				map(str, self.skt_raw.getpeername())
+			)
 
 			req = JagRequest(
 				self.skt_rfile,
@@ -1032,13 +1097,16 @@ class JagSession(LifeRemaining, NamedPrint):
 						code=500,
 					)
 			except JagErrCode as err:
-				print_exception_framed(err)
+				err.print(self.nprint, req_query=req.query)
+
 				if not reply.hwrite_locked:
 					self.send_error(
 						code=err.code,
 						msg=str(err),
 						err=err,
+						content_type=err.content_type,
 					)
+
 				if err.fatal or reply.hwrite_locked or reply.pwrite_locked:
 					break
 			except Exception as e:
